@@ -375,7 +375,7 @@ public:
                 juce::String chain;
                 for (auto& dev : track.devices) {
                     if (chain.isNotEmpty()) chain += " > ";
-                    chain += dev.displayName;
+                    chain += juce::String(dev.displayName);
                     if (dev.bypassed) chain += " (bypass)";
                 }
                 g.setColour(kAccent.withAlpha(0.85f));
@@ -906,12 +906,12 @@ private:
             auto findDesc = [&]() -> juce::Optional<juce::PluginDescription> {
                 juce::Optional<juce::PluginDescription> contains;
                 for (auto& desc : knownPlugins_.getTypes()) {
-                    if (desc.name.equalsIgnoreCase(want) ||
-                        desc.createIdentifierString() == want ||
-                        desc.fileOrIdentifier == want)
+                    if (desc.name.equalsIgnoreCase(juce::String(want)) ||
+                        desc.createIdentifierString() == juce::String(want) ||
+                        desc.fileOrIdentifier == juce::String(want))
                         return desc;
                     if (!contains.hasValue() &&
-                        desc.name.containsIgnoreCase(want))
+                        desc.name.containsIgnoreCase(juce::String(want)))
                         contains = desc;
                 }
                 return contains;
@@ -981,7 +981,7 @@ private:
             } else if (const Value* pv = args.find("param");
                        pv && pv->isString()) {
                 for (int i = 0; i < params.size(); ++i)
-                    if (params[i]->getName(128).containsIgnoreCase(pv->str)) {
+                    if (params[i]->getName(128).containsIgnoreCase(juce::String(pv->str))) {
                         param = params[i];
                         paramIndex = i;
                         break;
