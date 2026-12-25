@@ -1,3 +1,5 @@
+// Asserts must stay live even in Release builds (CI): some have side effects.
+#undef NDEBUG
 // Offline tests for the core model + engine. No JUCE, no audio device.
 #include "../src/core/Engine.h"
 #include <cassert>

@@ -34,6 +34,10 @@ struct DeviceSlot {
     std::string pluginId;
     std::string displayName;
     bool bypassed = false;
+    bool isInstrument = false;
+    // Stable identity assigned by the app layer when the plugin is loaded,
+    // so hosted instances stay attached to their slot when tracks move.
+    uint64_t slotId = 0;
     std::vector<uint8_t> stateBlob; // opaque plugin state, saved with project
 };
 

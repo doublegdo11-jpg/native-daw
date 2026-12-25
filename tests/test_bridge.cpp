@@ -1,3 +1,5 @@
+// Asserts must stay live even in Release builds (CI): some have side effects.
+#undef NDEBUG
 // Offline tests for the Muse bridge command handling + JSON layer.
 // No JUCE, no socket: Bridge::handle() is transport-agnostic.
 #include "../src/core/Bridge.h"
@@ -145,6 +147,64 @@ int main() {
     assert(ok(call(b, "{\"cmd\":\"delete_scene\",\"args\":{\"scene\":2}}")));
     assert(p.scenes.size() == 2 && p.tracks[0].clipSlots.size() == 2);
     assert(!ok(call(b, "{\"cmd\":\"delete_track\",\"args\":{\"track\":5}}")));
+
+    // plugin commands delegate to the app-layer handler
+    {
+        struct FakePlugins : daw::PluginCommands {
+            daw::Project& proj;
+            explicit FakePlugins(daw::Project& p) : proj(p) {}
+            bool handle(const std::string& cmd, const Value& args,
+                        Value& result, std::string& error) override {
+                if (cmd == "list_plugins") {
+                    Value arr = Value::makeArray();
+                    Value one = Value::makeObject();
+                    one.set("name", Value("MemScan"));
+                    arr.push(std::move(one));
+                    result.set("plugins", std::move(arr));
+                    return true;
+                }
+                if (cmd == "load_plugin") {
+                    int t = (int)args.num("track", -1);
+                    if (t < 0 || t >= (int)proj.tracks.size()) {
+                        error = "track index out of range";
+                        return false;
+                    }
+                    daw::DeviceSlot slot;
+                    slot.pluginId = "vst3:fake";
+                    slot.displayName = "MemScan";
+                    slot.isInstrument = true;
+                    slot.slotId = 1;
+                    proj.tracks[t].devices.push_back(slot);
+                    result.set("device", Value(0));
+                    result.set("name", Value("MemScan"));
+                    return true;
+                }
+                error = "not implemented in fake";
+                return false;
+            }
+        };
+        // without a handler, plugin commands are a clean error
+        assert(!ok(call(b, "{\"cmd\":\"list_plugins\"}")));
+        FakePlugins fake(p);
+        b.setPluginCommands(&fake);
+        r = call(b, "{\"cmd\":\"list_plugins\"}");
+        assert(ok(r) && result(r).find("plugins")->array.size() == 1);
+        r = call(b, "{\"cmd\":\"load_plugin\",\"args\":{\"track\":0,\"name\":\"MemScan\"}}");
+        assert(ok(r) && p.tracks[0].devices.size() == 1);
+        assert(!ok(call(b, "{\"cmd\":\"load_plugin\",\"args\":{\"track\":9}}")));
+        // get_state shows devices; bypass + remove are core commands
+        r = call(b, "{\"cmd\":\"get_state\"}");
+        const Value& devs = *result(r).find("tracks")->array[0].find("devices");
+        assert(devs.array.size() == 1);
+        assert(devs.array[0].text("name", "") == "MemScan");
+        assert(devs.array[0].flag("is_instrument", false));
+        assert(ok(call(b, "{\"cmd\":\"set_plugin_bypass\",\"args\":{\"track\":0,\"device\":0,\"bypassed\":true}}")));
+        assert(p.tracks[0].devices[0].bypassed);
+        assert(ok(call(b, "{\"cmd\":\"remove_plugin\",\"args\":{\"track\":0,\"device\":0}}")));
+        assert(p.tracks[0].devices.empty());
+        assert(!ok(call(b, "{\"cmd\":\"remove_plugin\",\"args\":{\"track\":0,\"device\":0}}")));
+        b.setPluginCommands(nullptr);
+    }
 
     std::printf("all bridge tests passed\n");
     return 0;

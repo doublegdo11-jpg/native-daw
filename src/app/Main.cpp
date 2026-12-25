@@ -8,7 +8,12 @@
 //   any existing DAW's artwork.
 // - Muse bridge: UDP server on 127.0.0.1:11412, JSON commands handled by
 //   daw::Bridge in the core (allowlist). See tools/muse_daw.py.
-// - Registers the VST3 plugin format for the next milestone.
+// - VST3 hosting: scan standard locations (+ exe folder), insert into a
+//   track chain from the FX menu or the bridge (load_plugin etc.),
+//   per-track rendering feeds clip MIDI to instruments and audio to
+//   effects, parameters via bridge or the plugin's own editor window.
+//   In-process hosting; a crashing plugin can take the DAW down (scan
+//   uses JUCE's dead-man's-pedal file). No PDC yet.
 //
 // Threading: one recursive mutex serialises project/engine access between
 // the audio callback, the message thread (UI) and the bridge thread.
@@ -17,7 +22,9 @@
 #include "core/Bridge.h"
 #include "core/Engine.h"
 #include "core/Model.h"
+#include <map>
 #include <mutex>
+#include <set>
 
 namespace {
 
@@ -115,8 +122,45 @@ private:
     int port_ = 0;
 };
 
+// Playhead handed to hosted plugins each block (transport state).
+class DawPlayHead : public juce::AudioPlayHead {
+public:
+    bool playing = false;
+    double bpm = 120.0;
+    double ppq = 0.0;
+    int beatsPerBar = 4;
+    juce::Optional<PositionInfo> getPosition() const override {
+        PositionInfo info;
+        info.setIsPlaying(playing);
+        info.setBpm(bpm);
+        info.setPpqPosition(ppq);
+        info.setTimeSignature(TimeSignature{beatsPerBar, 4});
+        return info;
+    }
+};
+
+// Window wrapping a plugin editor.
+class PluginWindow : public juce::DocumentWindow {
+public:
+    PluginWindow(const juce::String& name, juce::AudioProcessorEditor* editor,
+                 std::function<void()> onClose)
+        : DocumentWindow(name, kBg, DocumentWindow::closeButton),
+          onClose_(std::move(onClose)) {
+        setUsingNativeTitleBar(true);
+        setContentOwned(editor, true);
+        setResizable(editor->isResizable(), false);
+        centreWithSize(getWidth(), getHeight());
+    }
+    void closeButtonPressed() override {
+        if (onClose_) onClose_();
+    }
+private:
+    std::function<void()> onClose_;
+};
+
 class MainComponent : public juce::Component,
                       public juce::AudioIODeviceCallback,
+                      public daw::PluginCommands,
                       private juce::Timer {
 public:
     MainComponent()
@@ -125,8 +169,9 @@ public:
               std::lock_guard<std::recursive_mutex> lock(mutex_);
               return bridge_.handle(req);
           }) {
-        // VST3 hosting registration (scan/instantiate comes in milestone 3).
         formatManager_.addDefaultFormats(); // includes VST3 when JUCE_PLUGINHOST_VST3=1
+        bridge_.setPluginCommands(this);
+        loadPluginList();
 
         auto styleButton = [](juce::TextButton& b) {
             b.setColour(juce::TextButton::buttonColourId, kPanel);
@@ -219,12 +264,14 @@ public:
         stopTimer();
         bridgeServer_.stop();
         deviceManager_.removeAudioCallback(this);
+        editorWindows_.clear();
+        instances_.clear();
     }
 
     // ---- layout geometry ----
     static constexpr int kMargin = 10;
     static constexpr int kTransportH = 48;
-    static constexpr int kHeaderH = 108;
+    static constexpr int kHeaderH = 132;
     static constexpr int kSceneColW = 140;
     static constexpr int kCellH = 56;
     static constexpr int kStopRowH = 28;
@@ -281,8 +328,9 @@ public:
             // name is painted; controls sit under it
             hdr.volume->setBounds(h.getX() + 34, h.getY() + 44, h.getWidth() - 42, 18);
             hdr.pan->setBounds(h.getX() + 34, h.getY() + 66, h.getWidth() - 42, 18);
-            hdr.mute->setBounds(h.getX() + 8, h.getY() + kHeaderH - 24, 34, 18);
-            hdr.solo->setBounds(h.getX() + 48, h.getY() + kHeaderH - 24, 34, 18);
+            hdr.mute->setBounds(h.getX() + 8, h.getY() + 88, 34, 18);
+            hdr.solo->setBounds(h.getX() + 48, h.getY() + 88, 34, 18);
+            hdr.fx->setBounds(h.getX() + 88, h.getY() + 88, 62, 18);
         }
     }
 
@@ -323,6 +371,19 @@ public:
                        juce::Justification::centredLeft);
             g.drawText("PAN", h.getX() + 8, h.getY() + 66, 26, 18,
                        juce::Justification::centredLeft);
+            if (!track.devices.empty()) {
+                juce::String chain;
+                for (auto& dev : track.devices) {
+                    if (chain.isNotEmpty()) chain += " > ";
+                    chain += dev.displayName;
+                    if (dev.bypassed) chain += " (bypass)";
+                }
+                g.setColour(kAccent.withAlpha(0.85f));
+                g.setFont(juce::Font(juce::FontOptions(11.0f)));
+                g.drawText(chain, h.getX() + 8, h.getY() + 110,
+                           h.getWidth() - 16, 16,
+                           juce::Justification::centredLeft, true);
+            }
 
             // clip slots
             for (int s = 0; s < nScenes; ++s) {
@@ -436,7 +497,15 @@ public:
     // AudioIODeviceCallback
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
-        engine_.setSampleRate(device->getCurrentSampleRate());
+        sampleRate_ = device->getCurrentSampleRate();
+        blockSize_ = device->getCurrentBufferSizeSamples();
+        engine_.setSampleRate(sampleRate_);
+        trackBuffer_.setSize(2, juce::jmax(8192, blockSize_));
+        for (auto& [slotId, instance] : instances_) {
+            juce::ignoreUnused(slotId);
+            instance->setPlayConfigDetails(2, 2, sampleRate_, blockSize_);
+            instance->prepareToPlay(sampleRate_, blockSize_);
+        }
     }
     void audioDeviceStopped() override {}
     void audioDeviceIOCallbackWithContext(const float* const*, int,
@@ -446,16 +515,76 @@ public:
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         if ((int)scratch_.size() < numFrames * 2)
             scratch_.assign((size_t)numFrames * 2, 0.0f);
-        engine_.render(scratch_.data(), numFrames);
+        std::fill(scratch_.begin(), scratch_.begin() + numFrames * 2, 0.0f);
+        if (trackBuffer_.getNumSamples() < numFrames)
+            trackBuffer_.setSize(2, numFrames);
+        if ((int)trackScratch_.size() < numFrames * 2)
+            trackScratch_.assign((size_t)numFrames * 2, 0.0f);
+
+        playHead_.playing = engine_.playing();
+        playHead_.bpm = project_.tempoBpm;
+        playHead_.ppq = engine_.positionBeats();
+        playHead_.beatsPerBar = project_.beatsPerBar;
+
+        const bool anySolo = std::any_of(project_.tracks.begin(),
+                                         project_.tracks.end(),
+                                         [](const daw::Track& t) { return t.solo; });
+        engine_.beginBlock(numFrames);
+        for (int t = 0; t < (int)project_.tracks.size(); ++t) {
+            const auto& track = project_.tracks[(size_t)t];
+            engine_.renderTrack(t, trackScratch_.data(), numFrames);
+            trackBuffer_.clear();
+            for (int i = 0; i < numFrames; ++i) {
+                trackBuffer_.setSample(0, i, trackScratch_[(size_t)i * 2]);
+                trackBuffer_.setSample(1, i, trackScratch_[(size_t)i * 2 + 1]);
+            }
+            juce::MidiBuffer midi;
+            for (auto& ev : engine_.blockMidiEvents()) {
+                if (ev.track != t) continue;
+                using Kind = daw::MidiNoteEvent::Kind;
+                if (ev.kind == Kind::NoteOn)
+                    midi.addEvent(juce::MidiMessage::noteOn(1, ev.pitch, ev.velocity),
+                                  ev.sampleOffset);
+                else if (ev.kind == Kind::NoteOff)
+                    midi.addEvent(juce::MidiMessage::noteOff(1, ev.pitch),
+                                  ev.sampleOffset);
+                else
+                    midi.addEvent(juce::MidiMessage::allNotesOff(1), ev.sampleOffset);
+            }
+            // Device chain: instruments replace the internal synth audio,
+            // effects process whatever came before them.
+            for (auto& dev : track.devices) {
+                if (dev.bypassed) continue;
+                auto it = instances_.find(dev.slotId);
+                if (it == instances_.end()) continue;
+                auto& instance = it->second;
+                instance->setPlayHead(&playHead_);
+                if (dev.isInstrument)
+                    trackBuffer_.clear();
+                auto block = juce::AudioBuffer<float>(
+                    trackBuffer_.getArrayOfWritePointers(), 2, numFrames);
+                instance->processBlock(block, midi);
+            }
+            if (track.mute || (anySolo && !track.solo)) continue;
+            const double angle = (track.pan + 1.0) * juce::MathConstants<double>::pi / 4.0;
+            const float gl = track.volume * (float)std::cos(angle);
+            const float gr = track.volume * (float)std::sin(angle);
+            for (int i = 0; i < numFrames; ++i) {
+                scratch_[(size_t)i * 2] += trackBuffer_.getSample(0, i) * gl;
+                scratch_[(size_t)i * 2 + 1] += trackBuffer_.getSample(1, i) * gr;
+            }
+        }
+        engine_.endBlock();
         for (int ch = 0; ch < numOutputs; ++ch)
             for (int i = 0; i < numFrames; ++i)
-                output[ch][i] = scratch_[(size_t)i * 2 + (ch < 2 ? ch : 1)];
+                output[ch][i] = juce::jlimit(-1.0f, 1.0f,
+                    scratch_[(size_t)i * 2 + (ch < 2 ? ch : 1)]);
     }
 
 private:
     struct HeaderControls {
         std::unique_ptr<juce::Slider> volume, pan;
-        std::unique_ptr<juce::TextButton> mute, solo;
+        std::unique_ptr<juce::TextButton> mute, solo, fx;
     };
 
     double quantiseBeats() const {
@@ -469,7 +598,10 @@ private:
     std::string structureSignature() const {
         std::string sig = std::to_string(project_.tracks.size()) + "/" +
                           std::to_string(project_.scenes.size());
-        for (auto& t : project_.tracks) sig += "|" + t.name;
+        for (auto& t : project_.tracks) {
+            sig += "|" + t.name;
+            for (auto& d : t.devices) sig += ">" + d.displayName;
+        }
         for (auto& s : project_.scenes) sig += "#" + s.name;
         return sig;
     }
@@ -531,6 +663,11 @@ private:
                     project_.tracks[(size_t)t].solo =
                         headers_[(size_t)t].solo->getToggleState();
             };
+            hdr.fx = std::make_unique<juce::TextButton>("FX");
+            hdr.fx->setColour(juce::TextButton::buttonColourId, kCellEmpty);
+            hdr.fx->setColour(juce::TextButton::textColourOffId, kAccent);
+            hdr.fx->onClick = [this, t] { showFxMenu(t); };
+            addAndMakeVisible(*hdr.fx);
             headers_.push_back(std::move(hdr));
         }
         lastSignature_ = structureSignature();
@@ -538,9 +675,341 @@ private:
         resized();
     }
 
+
+    // ---- VST3 hosting ----
+    juce::File pluginListFile() const {
+        return juce::File::getSpecialLocation(
+                   juce::File::userApplicationDataDirectory)
+            .getChildFile("NativeDaw")
+            .getChildFile("pluginlist.xml");
+    }
+    void loadPluginList() {
+        auto file = pluginListFile();
+        if (!file.existsAsFile()) return;
+        if (auto xml = juce::XmlDocument::parse(file))
+            knownPlugins_.recreateFromXml(*xml);
+        scannedOnce_ = knownPlugins_.getNumTypes() > 0;
+    }
+    void savePluginList() {
+        auto file = pluginListFile();
+        file.getParentDirectory().createDirectory();
+        if (auto xml = knownPlugins_.createXml())
+            xml->writeTo(file);
+    }
+    // Caller holds mutex_. In-process scan; the dead-man's-pedal file
+    // lets JUCE skip a plugin that crashed a previous scan.
+    void scanPlugins() {
+        for (auto* format : formatManager_.getFormats()) {
+            if (format->getName() != "VST3") continue;
+            auto path = format->getDefaultLocationsToSearch();
+            auto exeDir = juce::File::getSpecialLocation(
+                              juce::File::currentExecutableFile)
+                              .getParentDirectory();
+            path.add(exeDir);
+            path.add(exeDir.getChildFile("VST3"));
+            auto pedal = pluginListFile().getSiblingFile("deadmanspedal.txt");
+            pedal.getParentDirectory().createDirectory();
+            juce::PluginDirectoryScanner scanner(knownPlugins_, *format, path,
+                                                 true, pedal);
+            juce::String nameBeingScanned;
+            while (scanner.scanNextFile(true, nameBeingScanned)) {
+            }
+        }
+        scannedOnce_ = true;
+        savePluginList();
+    }
+    daw::json::Value pluginListJson() const {
+        using daw::json::Value;
+        Value arr = Value::makeArray();
+        for (auto& desc : knownPlugins_.getTypes()) {
+            Value v = Value::makeObject();
+            v.set("name", Value(desc.name.toStdString()));
+            v.set("manufacturer", Value(desc.manufacturerName.toStdString()));
+            v.set("format", Value(desc.pluginFormatName.toStdString()));
+            v.set("is_instrument", Value(desc.isInstrument));
+            v.set("id", Value(desc.createIdentifierString().toStdString()));
+            v.set("path", Value(desc.fileOrIdentifier.toStdString()));
+            arr.push(std::move(v));
+        }
+        return arr;
+    }
+    // Caller holds mutex_. Returns device index or -1 with error set.
+    int loadPlugin(int track, const juce::PluginDescription& desc,
+                   std::string& error) {
+        juce::String juceError;
+        auto instance = formatManager_.createPluginInstance(
+            desc, sampleRate_, blockSize_, juceError);
+        if (!instance) {
+            error = "failed to load " + desc.name.toStdString() + ": " +
+                    juceError.toStdString();
+            return -1;
+        }
+        instance->setPlayConfigDetails(2, 2, sampleRate_, blockSize_);
+        instance->prepareToPlay(sampleRate_, blockSize_);
+        daw::DeviceSlot slot;
+        slot.pluginId = "vst3:" + desc.createIdentifierString().toStdString();
+        slot.displayName = desc.name.toStdString();
+        slot.isInstrument = desc.isInstrument;
+        slot.slotId = nextSlotId_++;
+        instances_[slot.slotId] = std::move(instance);
+        auto& devices = project_.tracks[(size_t)track].devices;
+        devices.push_back(slot);
+        structureDirty_ = true;
+        return (int)devices.size() - 1;
+    }
+    juce::AudioPluginInstance* instanceFor(int track, int device) {
+        if (track < 0 || track >= (int)project_.tracks.size()) return nullptr;
+        auto& devices = project_.tracks[(size_t)track].devices;
+        if (device < 0 || device >= (int)devices.size()) return nullptr;
+        auto it = instances_.find(devices[(size_t)device].slotId);
+        return it == instances_.end() ? nullptr : it->second.get();
+    }
+    void cleanupOrphanPlugins() {
+        std::set<uint64_t> live;
+        for (auto& t : project_.tracks)
+            for (auto& d : t.devices) live.insert(d.slotId);
+        for (auto it = editorWindows_.begin(); it != editorWindows_.end();)
+            it = live.count(it->first) ? std::next(it)
+                                       : editorWindows_.erase(it);
+        for (auto it = instances_.begin(); it != instances_.end();)
+            it = live.count(it->first) ? std::next(it) : instances_.erase(it);
+    }
+    void openPluginEditor(int track, int device) {
+        auto* instance = instanceFor(track, device);
+        if (!instance) return;
+        const uint64_t slotId =
+            project_.tracks[(size_t)track].devices[(size_t)device].slotId;
+        auto existing = editorWindows_.find(slotId);
+        if (existing != editorWindows_.end()) {
+            existing->second->toFront(true);
+            return;
+        }
+        if (!instance->hasEditor()) return;
+        auto* editor = instance->createEditorIfNeeded();
+        if (!editor) return;
+        auto window = std::make_unique<PluginWindow>(
+            instance->getName(), editor, [this, slotId] {
+                juce::MessageManager::callAsync(
+                    [this, slotId] { editorWindows_.erase(slotId); });
+            });
+        window->setVisible(true);
+        editorWindows_[slotId] = std::move(window);
+    }
+    void showFxMenu(int track) {
+        juce::PopupMenu menu;
+        menu.addItem(1, "Scan VST3 plugins");
+        menu.addSeparator();
+        auto types = knownPlugins_.getTypes();
+        if (types.isEmpty())
+            menu.addItem(-1, "No plugins scanned yet", false);
+        for (int i = 0; i < types.size(); ++i)
+            menu.addItem(100 + i,
+                         types[i].name +
+                             (types[i].isInstrument ? "  (instrument)" : ""));
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (track < 0 || track >= (int)project_.tracks.size()) return;
+        auto& devices = project_.tracks[(size_t)track].devices;
+        if (!devices.empty()) {
+            menu.addSeparator();
+            for (int d = 0; d < (int)devices.size(); ++d) {
+                juce::PopupMenu sub;
+                sub.addItem(1000 + d * 10, "Open editor");
+                sub.addItem(1000 + d * 10 + 1, "Bypass", true,
+                            devices[(size_t)d].bypassed);
+                sub.addItem(1000 + d * 10 + 2, "Remove");
+                menu.addSubMenu(devices[(size_t)d].displayName, sub);
+            }
+        }
+        menu.showMenuAsync(juce::PopupMenu::Options{},
+                           [this, track](int result) {
+                               handleFxMenuResult(track, result);
+                           });
+    }
+    void handleFxMenuResult(int track, int result) {
+        if (result == 0) return;
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (track < 0 || track >= (int)project_.tracks.size()) return;
+        if (result == 1) {
+            scanPlugins();
+            structureDirty_ = true;
+            repaint();
+            return;
+        }
+        if (result >= 100 && result < 1000) {
+            auto types = knownPlugins_.getTypes();
+            int index = result - 100;
+            if (index < types.size()) {
+                std::string error;
+                loadPlugin(track, types[index], error);
+            }
+            repaint();
+            return;
+        }
+        if (result >= 1000) {
+            int device = (result - 1000) / 10;
+            int action = (result - 1000) % 10;
+            auto& devices = project_.tracks[(size_t)track].devices;
+            if (device < 0 || device >= (int)devices.size()) return;
+            if (action == 0) openPluginEditor(track, device);
+            else if (action == 1) {
+                devices[(size_t)device].bypassed =
+                    !devices[(size_t)device].bypassed;
+                structureDirty_ = true;
+            } else if (action == 2) {
+                devices.erase(devices.begin() + device);
+                cleanupOrphanPlugins();
+                structureDirty_ = true;
+            }
+            repaint();
+        }
+    }
+
+    // daw::PluginCommands: bridge plugin commands. Caller (bridge
+    // thread) holds mutex_, so audio is paused during scan/load.
+    bool handle(const std::string& cmd, const daw::json::Value& args,
+                daw::json::Value& result, std::string& error) override {
+        using daw::json::Value;
+        auto requireTrack = [&](int& track) {
+            const Value* v = args.find("track");
+            if (!v || !v->isNumber()) {
+                error = "missing numeric arg: track";
+                return false;
+            }
+            track = (int)std::lround(v->number);
+            if (track < 0 || track >= (int)project_.tracks.size()) {
+                error = "track index out of range: " + std::to_string(track);
+                return false;
+            }
+            return true;
+        };
+        if (cmd == "scan_plugins") {
+            scanPlugins();
+            result.set("count", Value(knownPlugins_.getNumTypes()));
+            result.set("plugins", pluginListJson());
+            return true;
+        }
+        if (cmd == "list_plugins") {
+            result.set("scanned", Value(scannedOnce_));
+            result.set("count", Value(knownPlugins_.getNumTypes()));
+            result.set("plugins", pluginListJson());
+            return true;
+        }
+        if (cmd == "load_plugin") {
+            int track = -1;
+            if (!requireTrack(track)) return false;
+            const std::string want = args.text(
+                "name", args.text("id", args.text("path", "")));
+            if (want.empty()) {
+                error = "missing arg: name (or id/path)";
+                return false;
+            }
+            auto findDesc = [&]() -> juce::Optional<juce::PluginDescription> {
+                juce::Optional<juce::PluginDescription> contains;
+                for (auto& desc : knownPlugins_.getTypes()) {
+                    if (desc.name.equalsIgnoreCase(want) ||
+                        desc.createIdentifierString() == want ||
+                        desc.fileOrIdentifier == want)
+                        return desc;
+                    if (!contains.hasValue() &&
+                        desc.name.containsIgnoreCase(want))
+                        contains = desc;
+                }
+                return contains;
+            };
+            auto desc = findDesc();
+            if (!desc.hasValue() && !scannedOnce_) {
+                scanPlugins();
+                desc = findDesc();
+            }
+            if (!desc.hasValue()) {
+                error = "plugin not found: " + want +
+                        " (try scan_plugins, then list_plugins)";
+                return false;
+            }
+            const juce::PluginDescription descCopy = *desc;
+            int device = loadPlugin(track, descCopy, error);
+            if (device < 0) return false;
+            result.set("track", Value(track));
+            result.set("device", Value(device));
+            result.set("name", Value(descCopy.name.toStdString()));
+            result.set("is_instrument", Value(descCopy.isInstrument));
+            return true;
+        }
+        if (cmd == "get_plugin_params" || cmd == "set_plugin_param") {
+            int track = -1;
+            if (!requireTrack(track)) return false;
+            const Value* dv = args.find("device");
+            int device = dv && dv->isNumber() ? (int)std::lround(dv->number) : 0;
+            auto* instance = instanceFor(track, device);
+            if (!instance) {
+                error = "no plugin at track " + std::to_string(track) +
+                        " device " + std::to_string(device);
+                return false;
+            }
+            auto params = instance->getParameters();
+            if (cmd == "get_plugin_params") {
+                Value arr = Value::makeArray();
+                for (int i = 0; i < params.size(); ++i) {
+                    Value pv = Value::makeObject();
+                    pv.set("index", Value(i));
+                    pv.set("name",
+                           Value(params[i]->getName(128).toStdString()));
+                    pv.set("value", Value((double)params[i]->getValue()));
+                    pv.set("text", Value(params[i]
+                                             ->getCurrentValueAsText()
+                                             .toStdString()));
+                    arr.push(std::move(pv));
+                }
+                result.set("track", Value(track));
+                result.set("device", Value(device));
+                result.set("name", Value(instance->getName().toStdString()));
+                result.set("params", std::move(arr));
+                return true;
+            }
+            // set_plugin_param: param by index or name, value 0..1
+            const Value* vv = args.find("value");
+            if (!vv || !vv->isNumber()) {
+                error = "missing numeric arg: value (0..1)";
+                return false;
+            }
+            juce::AudioProcessorParameter* param = nullptr;
+            int paramIndex = -1;
+            if (const Value* pv = args.find("param"); pv && pv->isNumber()) {
+                paramIndex = (int)std::lround(pv->number);
+                if (paramIndex >= 0 && paramIndex < params.size())
+                    param = params[paramIndex];
+            } else if (const Value* pv = args.find("param");
+                       pv && pv->isString()) {
+                for (int i = 0; i < params.size(); ++i)
+                    if (params[i]->getName(128).containsIgnoreCase(pv->str)) {
+                        param = params[i];
+                        paramIndex = i;
+                        break;
+                    }
+            }
+            if (!param) {
+                error = "param not found (use get_plugin_params)";
+                return false;
+            }
+            param->setValueNotifyingHost(
+                juce::jlimit(0.0f, 1.0f, (float)vv->number));
+            result.set("track", Value(track));
+            result.set("device", Value(device));
+            result.set("param", Value(paramIndex));
+            result.set("name", Value(param->getName(128).toStdString()));
+            result.set("value", Value((double)param->getValue()));
+            result.set("text",
+                       Value(param->getCurrentValueAsText().toStdString()));
+            return true;
+        }
+        error = "unknown plugin cmd: " + cmd;
+        return false;
+    }
+
     void timerCallback() override {
         {
             std::lock_guard<std::recursive_mutex> lock(mutex_);
+            cleanupOrphanPlugins();
             if (structureDirty_ || structureSignature() != lastSignature_)
                 rebuildHeaders();
             // sync controls from model (bridge may have changed them)
@@ -565,6 +1034,9 @@ private:
                     hdr.pan->setValue(track.pan, juce::dontSendNotification);
                 hdr.mute->setToggleState(track.mute, juce::dontSendNotification);
                 hdr.solo->setToggleState(track.solo, juce::dontSendNotification);
+                hdr.fx->setButtonText(track.devices.empty()
+                    ? "FX"
+                    : "FX " + juce::String((int)track.devices.size()));
             }
         }
         repaint();
@@ -585,6 +1057,17 @@ private:
     std::string lastSignature_;
     bool structureDirty_ = false;
     std::vector<float> scratch_;
+    std::vector<float> trackScratch_;
+    // VST3 hosting state.
+    juce::KnownPluginList knownPlugins_;
+    std::map<uint64_t, std::unique_ptr<juce::AudioPluginInstance>> instances_;
+    std::map<uint64_t, std::unique_ptr<PluginWindow>> editorWindows_;
+    uint64_t nextSlotId_ = 1;
+    double sampleRate_ = 48000.0;
+    int blockSize_ = 512;
+    bool scannedOnce_ = false;
+    DawPlayHead playHead_;
+    juce::AudioBuffer<float> trackBuffer_{2, 8192};
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MainComponent)
 };
 

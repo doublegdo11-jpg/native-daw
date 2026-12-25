@@ -127,6 +127,18 @@ std::string Bridge::handle(const std::string& requestJson) {
                 for (auto& slot : t.clipSlots)
                     clips.push(slot ? clipJson(*slot) : Value());
                 tv.set("clips", std::move(clips));
+                Value devices = Value::makeArray();
+                for (int d = 0; d < (int)t.devices.size(); ++d) {
+                    const auto& dev = t.devices[d];
+                    Value dv = Value::makeObject();
+                    dv.set("index", Value(d));
+                    dv.set("plugin_id", Value(dev.pluginId));
+                    dv.set("name", Value(dev.displayName));
+                    dv.set("is_instrument", Value(dev.isInstrument));
+                    dv.set("bypassed", Value(dev.bypassed));
+                    devices.push(std::move(dv));
+                }
+                tv.set("devices", std::move(devices));
                 tracks.push(std::move(tv));
             }
             result.set("tracks", std::move(tracks));
@@ -268,6 +280,28 @@ std::string Bridge::handle(const std::string& requestJson) {
             if (s < (int)slots.size()) slots[s] = std::nullopt;
             result.set("track", Value(t));
             result.set("scene", Value(s));
+        } else if (cmd == "remove_plugin" || cmd == "set_plugin_bypass") {
+            int t = requireIndex(args, "track", nTracks, "track");
+            auto& devices = project_.tracks[t].devices;
+            int d = requireIndex(args, "device", (int)devices.size(), "device");
+            if (cmd == "remove_plugin") {
+                result.set("removed", Value(devices[d].displayName));
+                devices.erase(devices.begin() + d);
+            } else {
+                devices[d].bypassed = args.flag("bypassed", true);
+                result.set("bypassed", Value(devices[d].bypassed));
+            }
+            result.set("track", Value(t));
+            result.set("device", Value(d));
+            result.set("devices", Value((int)devices.size()));
+        } else if (cmd == "scan_plugins" || cmd == "list_plugins" ||
+                   cmd == "load_plugin" || cmd == "get_plugin_params" ||
+                   cmd == "set_plugin_param") {
+            if (!pluginCommands_)
+                fail("plugin hosting unavailable in this build");
+            std::string error;
+            if (!pluginCommands_->handle(cmd, args, result, error))
+                fail(error.empty() ? "plugin command failed" : error);
         } else {
             fail("unknown cmd: " + cmd);
         }

@@ -19,6 +19,14 @@ Usage:
       note format: pitch,start_beats[,duration_beats[,velocity 0-127 or 0-1]]
       creates the clip if the slot is empty; appends otherwise
   python muse_daw.py delete-clip TRACK SCENE
+  python muse_daw.py scan-plugins          (scan VST3 folders; may take a while)
+  python muse_daw.py plugins               (list scanned plugins)
+  python muse_daw.py load-plugin TRACK NAME   (e.g. load-plugin 0 MemScan)
+  python muse_daw.py remove-plugin TRACK DEVICE
+  python muse_daw.py bypass-plugin TRACK DEVICE 0|1
+  python muse_daw.py plugin-params TRACK DEVICE
+  python muse_daw.py set-param TRACK DEVICE PARAM VALUE_0_TO_1
+      PARAM is an index or a name fragment, e.g. set-param 0 0 erosion 0.8
   python muse_daw.py raw '{"cmd":"get_state","args":{}}'
 
 Standard library only. Port override: MUSE_DAW_PORT env var.
@@ -123,6 +131,30 @@ def main(argv):
                                  "scene": int(rest[1]), "notes": notes})
     elif cmd == "delete-clip":
         out = call("delete_clip", {"track": int(rest[0]), "scene": int(rest[1])})
+    elif cmd == "scan-plugins":
+        out = call("scan_plugins", timeout=180.0)
+    elif cmd == "plugins":
+        out = call("list_plugins")
+    elif cmd == "load-plugin":
+        out = call("load_plugin", {"track": int(rest[0]),
+                                   "name": " ".join(rest[1:])},
+                   timeout=60.0)
+    elif cmd == "remove-plugin":
+        out = call("remove_plugin", {"track": int(rest[0]),
+                                     "device": int(rest[1])})
+    elif cmd == "bypass-plugin":
+        out = call("set_plugin_bypass", {"track": int(rest[0]),
+                                         "device": int(rest[1]),
+                                         "bypassed": bool(int(rest[2]))})
+    elif cmd == "plugin-params":
+        out = call("get_plugin_params", {"track": int(rest[0]),
+                                         "device": int(rest[1])})
+    elif cmd == "set-param":
+        param = int(rest[2]) if rest[2].isdigit() else rest[2]
+        out = call("set_plugin_param", {"track": int(rest[0]),
+                                        "device": int(rest[1]),
+                                        "param": param,
+                                        "value": float(rest[3])})
     elif cmd == "raw":
         req = json.loads(rest[0])
         out = call(req["cmd"], req.get("args"))

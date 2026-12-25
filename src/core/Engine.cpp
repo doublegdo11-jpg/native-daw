@@ -60,7 +60,13 @@ void Engine::applyLaunches(double beat) {
             continue; // track deleted since the request: drop it
         if (r.atBeat <= beat + 1e-9) {
             playingClips_[r.track] = {r.scene, r.atBeat, 0.0};
-            // Kill voices of a stopped/replaced clip on this track.
+            // Kill voices of a stopped/replaced clip on this track, and
+            // tell hosted instruments so their notes do not hang.
+            for (auto& v : voices_)
+                if (v.track == r.track)
+                    blockMidi_.push_back({MidiNoteEvent::Kind::NoteOff,
+                                          r.track, beatToOffset(r.atBeat),
+                                          v.pitch, 0.0f});
             voices_.erase(std::remove_if(voices_.begin(), voices_.end(),
                                          [&](const Voice& v) { return v.track == r.track; }),
                           voices_.end());
@@ -92,52 +98,109 @@ void Engine::scheduleNotesForBlock(double blockStart, double blockEnd) {
             if (!clip.loop && loop > 0) break;
             for (const auto& n : clip.notes) {
                 double noteBeat = loopStartBeat + n.startBeat;
+                double noteEnd = noteBeat + n.lengthBeat;
                 if (noteBeat >= blockStart && noteBeat < blockEnd) {
                     voices_.push_back({t, n.pitch, 0.0,
                                        2.0 * kPi * midiToHz(n.pitch) / sampleRate_,
-                                       n.velocity, noteBeat + n.lengthBeat});
+                                       n.velocity, noteEnd});
+                    blockMidi_.push_back({MidiNoteEvent::Kind::NoteOn, t,
+                                          beatToOffset(noteBeat), n.pitch,
+                                          n.velocity});
                 }
+                if (noteEnd >= blockStart && noteEnd < blockEnd &&
+                    noteBeat < blockEnd)
+                    blockMidi_.push_back({MidiNoteEvent::Kind::NoteOff, t,
+                                          beatToOffset(noteEnd), n.pitch,
+                                          0.0f});
             }
         }
     }
 }
 
-void Engine::render(float* out, int numFrames) {
+int Engine::beatToOffset(double beat) const {
+    if (blockFrames_ <= 0 || blockEndBeat_ <= blockStartBeat_) return 0;
+    double frac = (beat - blockStartBeat_) / (blockEndBeat_ - blockStartBeat_);
+    return std::clamp((int)std::lround(frac * blockFrames_), 0, blockFrames_ - 1);
+}
+
+void Engine::beginBlock(int numFrames) {
+    blockFrames_ = numFrames;
+    blockMidi_.clear();
+    blockStartBeat_ = positionBeats_;
+    const double beatsPerSample =
+        sampleRate_ > 0 ? project_.tempoBpm / 60.0 / sampleRate_ : 0.0;
+    blockEndBeat_ = playing_ ? blockStartBeat_ + beatsPerSample * numFrames
+                             : blockStartBeat_;
+    if (allNotesOffPending_) {
+        allNotesOffPending_ = false;
+        for (int t = 0; t < (int)project_.tracks.size(); ++t)
+            blockMidi_.push_back({MidiNoteEvent::Kind::AllNotesOff, t, 0, 0, 0.0f});
+    }
+    if (!playing_ || sampleRate_ <= 0) return;
+    applyLaunches(blockStartBeat_);
+    scheduleNotesForBlock(blockStartBeat_, blockEndBeat_);
+    std::sort(blockMidi_.begin(), blockMidi_.end(),
+              [](const MidiNoteEvent& a, const MidiNoteEvent& b) {
+                  return a.sampleOffset < b.sampleOffset;
+              });
+}
+
+void Engine::renderTrack(int track, float* out, int numFrames) {
     std::fill(out, out + numFrames * 2, 0.0f);
     if (!playing_ || sampleRate_ <= 0) return;
-
+    if (track < 0 || track >= (int)project_.tracks.size()) return;
     const double beatsPerSample = project_.tempoBpm / 60.0 / sampleRate_;
-    const double blockStart = positionBeats_;
-    const double blockEnd = blockStart + beatsPerSample * numFrames;
-
-    applyLaunches(blockStart);
-    scheduleNotesForBlock(blockStart, blockEnd);
-
-    const bool anySolo = std::any_of(project_.tracks.begin(), project_.tracks.end(),
-                                     [](const Track& t) { return t.solo; });
-
+    // Voices are shared across tracks; each voice advances its phase only
+    // when its own track renders, exactly once per block.
     for (int i = 0; i < numFrames; ++i) {
-        double beat = blockStart + beatsPerSample * i;
-        float l = 0.0f, r = 0.0f;
+        double beat = blockStartBeat_ + beatsPerSample * i;
+        float s = 0.0f;
         for (auto& v : voices_) {
-            if (beat >= v.endBeat) continue;
-            const auto& track = project_.tracks[v.track];
-            if (track.mute || (anySolo && !track.solo)) continue;
-            float s = (float)std::sin(v.phase) * v.velocity * 0.25f * track.volume;
-            // Simple constant-power pan.
-            double angle = (track.pan + 1.0) * kPi / 4.0;
-            l += s * (float)std::cos(angle);
-            r += s * (float)std::sin(angle);
+            if (v.track != track || beat >= v.endBeat) continue;
+            s += (float)std::sin(v.phase) * v.velocity * 0.25f;
             v.phase += v.phaseInc;
             if (v.phase > 2.0 * kPi) v.phase -= 2.0 * kPi;
         }
-        out[i * 2] = std::clamp(l, -1.0f, 1.0f);
-        out[i * 2 + 1] = std::clamp(r, -1.0f, 1.0f);
+        out[i * 2] = s;
+        out[i * 2 + 1] = s;
     }
+}
+
+void Engine::endBlock() {
+    if (!playing_) return;
     voices_.erase(std::remove_if(voices_.begin(), voices_.end(),
-                                 [&](const Voice& v) { return v.endBeat <= blockEnd; }),
+                                 [&](const Voice& v) {
+                                     return v.endBeat <= blockEndBeat_;
+                                 }),
                   voices_.end());
-    positionBeats_ = blockEnd;
+    positionBeats_ = blockEndBeat_;
+}
+
+void Engine::render(float* out, int numFrames) {
+    std::fill(out, out + numFrames * 2, 0.0f);
+    beginBlock(numFrames);
+    if (playing_ && sampleRate_ > 0) {
+        const bool anySolo = std::any_of(project_.tracks.begin(),
+                                         project_.tracks.end(),
+                                         [](const Track& t) { return t.solo; });
+        if ((int)trackScratch_.size() < numFrames * 2)
+            trackScratch_.assign((size_t)numFrames * 2, 0.0f);
+        for (int t = 0; t < (int)project_.tracks.size(); ++t) {
+            renderTrack(t, trackScratch_.data(), numFrames);
+            const auto& track = project_.tracks[t];
+            if (track.mute || (anySolo && !track.solo)) continue;
+            const double angle = (track.pan + 1.0) * kPi / 4.0;
+            const float gl = track.volume * (float)std::cos(angle);
+            const float gr = track.volume * (float)std::sin(angle);
+            for (int i = 0; i < numFrames; ++i) {
+                out[i * 2] += trackScratch_[(size_t)i * 2] * gl;
+                out[i * 2 + 1] += trackScratch_[(size_t)i * 2 + 1] * gr;
+            }
+        }
+        for (int i = 0; i < numFrames * 2; ++i)
+            out[i] = std::clamp(out[i], -1.0f, 1.0f);
+    }
+    endBlock();
 }
 
 } // namespace daw

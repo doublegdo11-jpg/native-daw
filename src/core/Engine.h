@@ -9,6 +9,15 @@
 
 namespace daw {
 
+struct MidiNoteEvent {
+    enum class Kind { NoteOn, NoteOff, AllNotesOff };
+    Kind kind = Kind::NoteOn;
+    int track = -1;
+    int sampleOffset = 0;
+    int pitch = 60;
+    float velocity = 0.8f; // 0..1
+};
+
 struct LaunchRequest {
     int track = -1;
     int scene = -1;       // -1 = stop this track's clip
@@ -24,7 +33,10 @@ public:
     double positionBeats() const { return positionBeats_; }
     bool playing() const { return playing_; }
     void play() { playing_ = true; }
-    void stop() { playing_ = false; positionBeats_ = 0.0; clearVoices(); }
+    void stop() {
+        playing_ = false; positionBeats_ = 0.0; clearVoices();
+        allNotesOffPending_ = true; // hosted instruments must not hang
+    }
 
     // Queue a clip launch/stop, quantised to quantiseBeats (0 = immediate).
     void launchClip(int track, int scene, double quantiseBeats);
@@ -46,9 +58,24 @@ public:
         clearVoices();
     }
 
-    // Render interleaved stereo float. Real-time safe-ish: no allocation
-    // after warm-up except voice list growth (to be pooled in milestone 2).
+    // Render interleaved stereo float (all tracks mixed, volume/pan/
+    // mute/solo applied). Real-time safe-ish: no allocation after warm-up
+    // except voice list growth (to be pooled in a later milestone).
     void render(float* interleavedStereo, int numFrames);
+
+    // Per-track rendering for the app layer, which inserts hosted VST3
+    // plugins into each track chain before the mixer stage:
+    //   beginBlock(frames);
+    //   for each track: renderTrack(t, buf, frames); run plugins with
+    //                   blockMidiEvents() filtered to t; apply mixer;
+    //   endBlock();
+    // renderTrack output is raw (no volume/pan/mute/solo applied).
+    void beginBlock(int numFrames);
+    void renderTrack(int track, float* interleavedStereo, int numFrames);
+    void endBlock();
+    const std::vector<MidiNoteEvent>& blockMidiEvents() const {
+        return blockMidi_;
+    }
 
 private:
     struct Voice {
@@ -68,6 +95,7 @@ private:
     void clearVoices() { voices_.clear(); }
     void applyLaunches(double beat);
     void scheduleNotesForBlock(double blockStartBeat, double blockEndBeat);
+    int beatToOffset(double beat) const;
 
     Project& project_;
     double sampleRate_ = 48000.0;
@@ -76,6 +104,13 @@ private:
     std::vector<LaunchRequest> pending_;
     std::vector<PlayingClip> playingClips_; // per track, sized lazily
     std::vector<Voice> voices_;
+    // Current block (between beginBlock and endBlock).
+    int blockFrames_ = 0;
+    double blockStartBeat_ = 0.0;
+    double blockEndBeat_ = 0.0;
+    std::vector<MidiNoteEvent> blockMidi_;
+    std::vector<float> trackScratch_;
+    bool allNotesOffPending_ = false;
 };
 
 } // namespace daw

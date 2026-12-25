@@ -5,7 +5,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Configure (JUCE app)
+      - name: Configure (JUCE app + MemScan VST3)
         run: cmake -B build -DDAW_BUILD_APP=ON -A x64
       - name: Build
         run: cmake --build build --config Release -j 4
@@ -13,7 +13,14 @@ jobs:
         run: |
           .\build\Release\test_core.exe
           .\build\Release\test_bridge.exe
+          .\build\Release\test_memscan.exe
+      - name: Stage artefact (exe + VST3 bundle side by side)
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/NativeDawApp_artefacts/Release/NativeDaw.exe dist/
+          Copy-Item build/MemScanPlugin_artefacts/Release/VST3/MemScan.vst3 dist/ -Recurse
+          Get-ChildItem -Recurse dist | Select-Object FullName
       - uses: actions/upload-artifact@v4
         with:
           name: NativeDaw-windows
-          path: build/NativeDawApp_artefacts/Release/NativeDaw.exe
+          path: dist
