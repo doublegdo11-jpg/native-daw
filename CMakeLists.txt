@@ -34,6 +34,7 @@ if(DAW_BUILD_APP)
         COMPANY_NAME "sakijun"
         BUNDLE_ID "jp.sakijun.nativedaw")
     target_sources(NativeDawApp PRIVATE src/app/Main.cpp)
+    juce_generate_juce_header(NativeDawApp)
     target_compile_definitions(NativeDawApp PRIVATE
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
