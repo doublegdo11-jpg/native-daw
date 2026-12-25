@@ -8,6 +8,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(daw_core STATIC
     src/core/Model.cpp
     src/core/Engine.cpp
+    src/core/Json.cpp
+    src/core/Bridge.cpp
 )
 target_include_directories(daw_core PUBLIC src)
 
@@ -15,6 +17,9 @@ enable_testing()
 add_executable(test_core tests/test_core.cpp)
 target_link_libraries(test_core PRIVATE daw_core)
 add_test(NAME core COMMAND test_core)
+add_executable(test_bridge tests/test_bridge.cpp)
+target_link_libraries(test_bridge PRIVATE daw_core)
+add_test(NAME bridge COMMAND test_bridge)
 
 # ---- JUCE app layer (Windows/macOS/Linux desktop) ----
 # Off by default so the core builds anywhere. Enable with:

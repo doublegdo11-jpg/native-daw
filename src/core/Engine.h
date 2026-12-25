@@ -29,6 +29,22 @@ public:
     // Queue a clip launch/stop, quantised to quantiseBeats (0 = immediate).
     void launchClip(int track, int scene, double quantiseBeats);
     void launchScene(int scene, double quantiseBeats);
+    void stopAllClips(double quantiseBeats);
+
+    // Introspection for UI / bridge. -1 = nothing playing/pending.
+    int playingScene(int track) const;
+    int pendingScene(int track) const; // scene queued, -1 = stop queued/none
+    bool hasPending(int track) const;
+    // 0..1 progress inside the playing clip's loop, -1 if none.
+    double clipProgress(int track) const;
+    const Project& project() const { return project_; }
+    // Call after tracks/scenes are added or removed so per-track
+    // playback state cannot point at the wrong track.
+    void onStructureChanged() {
+        pending_.clear();
+        playingClips_.clear();
+        clearVoices();
+    }
 
     // Render interleaved stereo float. Real-time safe-ish: no allocation
     // after warm-up except voice list growth (to be pooled in milestone 2).

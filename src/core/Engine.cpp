@@ -17,12 +17,48 @@ void Engine::launchScene(int scene, double quantiseBeats) {
         launchClip(t, scene, quantiseBeats);
 }
 
+void Engine::stopAllClips(double quantiseBeats) {
+    for (int t = 0; t < (int)project_.tracks.size(); ++t)
+        launchClip(t, -1, quantiseBeats);
+}
+
+int Engine::playingScene(int track) const {
+    if (track < 0 || track >= (int)playingClips_.size()) return -1;
+    return playingClips_[track].scene;
+}
+
+bool Engine::hasPending(int track) const {
+    for (auto& r : pending_)
+        if (r.track == track) return true;
+    return false;
+}
+
+int Engine::pendingScene(int track) const {
+    int scene = -1;
+    for (auto& r : pending_)
+        if (r.track == track) scene = r.scene; // last request wins
+    return scene;
+}
+
+double Engine::clipProgress(int track) const {
+    int scene = playingScene(track);
+    if (scene < 0 || track >= (int)project_.tracks.size()) return -1.0;
+    const auto& slots = project_.tracks[track].clipSlots;
+    if (scene >= (int)slots.size() || !slots[scene]) return -1.0;
+    double len = slots[scene]->lengthBeats;
+    if (len <= 0) return -1.0;
+    double pos = std::fmod(positionBeats_ - playingClips_[track].startBeat, len);
+    if (pos < 0) pos += len;
+    return pos / len;
+}
+
 void Engine::applyLaunches(double beat) {
     playingClips_.resize(project_.tracks.size());
     std::vector<LaunchRequest> rest;
     for (auto& r : pending_) {
-        if (r.atBeat <= beat + 1e-9 && r.track >= 0 &&
-            r.track < (int)project_.tracks.size()) {
+        if (r.track < 0 || r.track >= (int)project_.tracks.size())
+            continue; // track deleted since the request: drop it
+        if (r.atBeat <= beat + 1e-9) {
             playingClips_[r.track] = {r.scene, r.atBeat, 0.0};
             // Kill voices of a stopped/replaced clip on this track.
             voices_.erase(std::remove_if(voices_.begin(), voices_.end(),

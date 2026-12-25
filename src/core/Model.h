@@ -40,6 +40,7 @@ struct DeviceSlot {
 struct Track {
     std::string name;
     bool isMidi = true;
+    uint32_t colorRgb = 0; // 0xRRGGBB, 0 = auto (palette by index in UI)
     float volume = 0.8f;  // linear 0..1.25
     float pan = 0.0f;     // -1..1
     bool mute = false;
